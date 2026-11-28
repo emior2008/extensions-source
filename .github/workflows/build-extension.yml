@@ -1,0 +1,49 @@
+name: Build patched extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "Extension module, e.g. :src:en:example"
+        required: true
+        type: string
+      sdk_platform:
+        description: "Android SDK package required by your checkout"
+        required: true
+        default: "platforms;android-37.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Apply patch
+        run: |
+          git apply --check extension.patch
+          git apply extension.patch
+
+      - name: Install Android platform
+        env:
+          SDK_PLATFORM: ${{ inputs.sdk_platform }}
+        run: sdkmanager "$SDK_PLATFORM"
+
+      - name: Build APK
+        env:
+          MODULE: ${{ inputs.module }}
+        run: bash ./gradlew "${MODULE}:assembleDebug"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-apk
+          path: src/**/build/outputs/apk/**/*.apk
+          if-no-files-found: error
