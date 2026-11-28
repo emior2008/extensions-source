@@ -1,0 +1,1005 @@
+diff --git a/core/src/main/kotlin/keiyoushi/source/KeiSource.kt b/core/src/main/kotlin/keiyoushi/source/KeiSource.kt
+index 5372ca0..4cd322d 100644
+--- a/core/src/main/kotlin/keiyoushi/source/KeiSource.kt
++++ b/core/src/main/kotlin/keiyoushi/source/KeiSource.kt
+@@ -254,9 +254,11 @@ abstract class KeiSource : HttpSource() {
+         return MangasPage(listOfNotNull(manga), hasNextPage = false)
+     }
+ 
++    protected open suspend fun getSearchUrl(url: HttpUrl, page: Int, filters: FilterList): MangasPage = getMangasByUrl(url, page)
++
+     final override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
+         query.toHttpUrlOrNull()?.also { url ->
+-            return getMangasByUrl(url, page)
++            return getSearchUrl(url, page, filters)
+         }
+ 
+         return getSearchMangaList(page, query, filters)
+diff --git a/src/en/comix/build.gradle.kts b/src/en/comix/build.gradle.kts
+index 234bfc6..2d79d9c 100644
+--- a/src/en/comix/build.gradle.kts
++++ b/src/en/comix/build.gradle.kts
+@@ -5,13 +5,15 @@ plugins {
+ }
+ 
+ keiyoushi {
+-    name = "Comix"
+-    versionCode = 66
++    name = "Comix Test"
++    pkgName = "en.comixtest"
++    versionCode = 116
+     contentWarning = ContentWarning.MIXED
+     libVersion = "1.6"
+ 
+     source {
+         lang = "en"
++        id = 4128055669143900114L
+         baseUrl {
+             mirrors(
+                 "https://comix.to",
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Browse116.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Browse116.kt
+new file mode 100644
+index 0000000..bce02af
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Browse116.kt
+@@ -0,0 +1,73 @@
++package eu.kanade.tachiyomi.extension.en.comix
++
++import keiyoushi.utils.parseAs
++import okhttp3.HttpUrl
++
++internal fun mergeBrowse116(selected: HttpUrl, link: HttpUrl): HttpUrl? {
++    val out = selected.newBuilder()
++    val arrays = setOf("authors","artists","genres_in","genres_ex","demographics","types","statuses","content_rating")
++    for (raw in link.queryParameterNames) {
++        val key = when(val k=raw.removeSuffix("[]")) { "demos" -> "demographics"; "tags_in" -> "genres_in"; "tags_ex" -> "genres_ex"; "q" -> "keyword"; else -> k }
++        val values = link.queryParameterValues(raw).filterNotNull()
++        if (values.isEmpty()) continue
++        val value = values.last()
++        when {
++            key in setOf("page","limit") -> Unit
++            key in arrays -> {
++                val param = "$key[]"
++                val existing = if (key in setOf("authors","artists","genres_in","genres_ex","demographics")) out.build().queryParameterValues(param).filterNotNull() else emptyList()
++                out.removeAllQueryParameters(param)
++                (existing + values.flatMap { it.split(',') }).filter(String::isNotBlank).distinct().forEach { out.addQueryParameter(param,it) }
++            }
++            key == "sort" -> {
++                val bits = value.split(':')
++                require(bits.size == 2 && bits[1] in setOf("asc","desc") && bits[0].matches(Regex("[a-z0-9_]+"))) { "Unsupported collection of sort values" }
++                out.build().queryParameterNames.filter { it.startsWith("order[") }.forEach { out.removeAllQueryParameters(it) }
++                out.addQueryParameter("order[${bits[0]}]",bits[1])
++            }
++            key == "min_chap" || key == "max_chap" -> {
++                val v = value.toInt()
++                val other = selected.queryParameter(key)?.toIntOrNull() ?: v
++                out.setQueryParameter(key, (if(key=="min_chap") maxOf(v,other) else minOf(v,other)).toString())
++            }
++            key in setOf("keyword","year_from","year_to","genres_mode") -> out.setQueryParameter(key,value)
++            else -> return null
++        }
++    }
++    return out.build()
++}
++
++internal suspend fun browsePage116(selected: HttpUrl, link: HttpUrl): eu.kanade.tachiyomi.source.model.MangasPage {
++    val sheet = link.newBuilder().query(null)
++    selected.queryParameterNames.forEach { name ->
++        val vals = selected.queryParameterValues(name).filterNotNull()
++        when {
++            name.startsWith("order[") -> sheet.addQueryParameter("sort",name.substringAfter('[').substringBefore(']') + ":" + vals.first())
++            name == "demographics[]" -> sheet.addQueryParameter("demos",vals.joinToString(","))
++            name.endsWith("[]") -> sheet.addQueryParameter(name.removeSuffix("[]"),vals.joinToString(","))
++            else -> vals.forEach { sheet.addQueryParameter(name,it) }
++        }
++    }
++    val target = BrowseLinks114.merge(link,sheet.build())
++    val expected = org.json.JSONObject.quote(target.toString())
++    val script = """(() => {
++      if(location.href !== $expected) return null;
++      const el=document.querySelector('#initial-data'); if(!el) return null;
++      try {
++        const qs=JSON.parse(el.textContent).queries, lists=[];
++        for(const value of Object.values(qs||{})){
++          const d=value?.result??value;
++          if(Array.isArray(d?.items)&&d.meta?.page===${selected.queryParameter("page")?.toIntOrNull() ?: 1}&&Number.isInteger(d.meta.lastPage)
++             &&d.items.every(it=>typeof it.title==="string"&&String(it.url).startsWith("/title/")))lists.push(d);
++        }
++        return lists.length===1?JSON.stringify(lists[0]):null;
++      } catch(e){return null;}
++    })()"""
++    val raw = keiyoushi.utils.runWebView<String> {
++        javaScriptEnabled=true; domStorageEnabled=true; blockImages=true
++        poll { evaluateJs(script) { if(it.startsWith("\"")) resolve(it.parseAs<String>()) } }
++        loadUrl(target.toString())
++    }
++    val result=raw.parseAs<MangaItems>()
++    return eu.kanade.tachiyomi.source.model.MangasPage(result.items.map { it.toBasicSManga(link) },result.meta.page<result.meta.lastPage)
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/BrowseLinks114.java b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/BrowseLinks114.java
+new file mode 100644
+index 0000000..06668cd
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/BrowseLinks114.java
+@@ -0,0 +1,111 @@
++package eu.kanade.tachiyomi.extension.en.comix;
++import java.net.URI;
++import java.net.URLDecoder;
++import java.net.URLEncoder;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.Map;
++import java.io.UnsupportedEncodingException;
++import okhttp3.HttpUrl;
++
++/** Route a pasted public Comix browse URL through the existing browse loader. */
++public final class BrowseLinks114 {
++    private BrowseLinks114() {}
++
++    static String browsePath(String text,int page) {
++        if(text==null||text.length()>8192||page<1)return null;
++        String input=text.trim();
++        if(!input.regionMatches(true,0,"https://",0,8)&&!input.regionMatches(true,0,"http://",0,7))return null;
++        try {
++            URI u=URI.create(input);
++            String host=u.getHost();
++            boolean https="https".equalsIgnoreCase(u.getScheme());
++            if(u.getRawUserInfo()!=null||(u.getPort()!=-1&&u.getPort()!=(https?443:80)))return null;
++            if(!"comix.to".equalsIgnoreCase(host)&&!"www.comix.to".equalsIgnoreCase(host)
++               &&!"comix.ws".equalsIgnoreCase(host)&&!"www.comix.ws".equalsIgnoreCase(host))return null;
++            String path=u.getRawPath();
++            if(!"/browse".equals(path)&&!"/browse/".equals(path))return null;
++            StringBuilder target=new StringBuilder("/browse?page=").append(page);
++            String query=u.getRawQuery();
++            if(query!=null)for(String field:query.split("&")){
++                if(field.isEmpty())continue;
++                int eq=field.indexOf('=');
++                String name=URLDecoder.decode(eq<0?field:field.substring(0,eq),"UTF-8");
++                if("page".equalsIgnoreCase(name)||"page[]".equalsIgnoreCase(name))continue;
++                target.append('&').append(field);
++            }
++            return target.toString();
++        } catch(IllegalArgumentException|UnsupportedEncodingException bad) {
++            return null;
++        }
++    }
++
++    public static String keyword(String text) {
++        String path=browsePath(text,1);
++        if(path==null)return text;
++        Map<String,String> q=query(URI.create(path));
++        return q.getOrDefault("q",q.getOrDefault("keyword",""));
++    }
++
++    public static HttpUrl merge(HttpUrl link,HttpUrl selected) {
++        return HttpUrl.Companion.get(mergeUrls(link.toString(),selected.toString()));
++    }
++
++    static String mergeUrls(String link,String selected) {
++        URI base=URI.create(link);
++        Map<String,String> filters=query(base), ui=query(URI.create(selected));
++        ui.remove("q"); // The search box held the copied URL, not a keyword.
++        ui.remove("keyword");
++        ui.remove("page");
++        for(Map.Entry<String,String> entry:ui.entrySet()) {
++            String name=entry.getKey(), value=entry.getValue();
++            if(Arrays.asList("authors","artists","genres_in","genres_ex","demos","tags_in","tags_ex").contains(name)
++                    && filters.containsKey(name)) {
++                LinkedHashSet<String> union=new LinkedHashSet<>(Arrays.asList(filters.get(name).split(",")));
++                union.addAll(Arrays.asList(value.split(",")));
++                union.remove("");
++                filters.put(name,String.join(",",union));
++            } else if("min_chap".equals(name)||"max_chap".equals(name)) {
++                String prior=filters.get(name);
++                if(prior==null)filters.put(name,value);
++                else {
++                    try {
++                        int a=Integer.parseInt(prior),b=Integer.parseInt(value);
++                        filters.put(name,Integer.toString("min_chap".equals(name)?Math.max(a,b):Math.min(a,b)));
++                    }catch(NumberFormatException ignored) { }
++                }
++            } else {
++                filters.putIfAbsent(name,value);
++            }
++        }
++        StringBuilder out=new StringBuilder(base.getScheme()).append("://").append(base.getRawAuthority()).append("/browse?");
++        for(Map.Entry<String,String> e:filters.entrySet()) {
++            if(out.charAt(out.length()-1)!='?')out.append('&');
++            out.append(encode(e.getKey())).append('=').append(encode(e.getValue()));
++        }
++        return out.toString();
++    }
++
++    private static Map<String,String> query(URI url) {
++        Map<String,String> params=new LinkedHashMap<>();
++        String query=url.getRawQuery();
++        if(query==null)return params;
++        for(String part:query.split("&")) {
++            int eq=part.indexOf('=');
++            String key=decode(eq<0?part:part.substring(0,eq));
++            String value=eq<0?"":decode(part.substring(eq+1));
++            if(!key.isEmpty())params.putIfAbsent(key,value);
++        }
++        return params;
++    }
++
++    private static String decode(String value) {
++        try{return URLDecoder.decode(value,"UTF-8");}
++        catch(UnsupportedEncodingException impossible){throw new AssertionError(impossible);}
++    }
++    private static String encode(String value) {
++        try{return URLEncoder.encode(value,"UTF-8").replace("+","%20");}
++        catch(UnsupportedEncodingException impossible){throw new AssertionError(impossible);}
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collection110.java b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collection110.java
+new file mode 100644
+index 0000000..5ec936f
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collection110.java
+@@ -0,0 +1,89 @@
++package comix.test;
++
++import java.net.URI;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** Public collection mode: no copied filters, remote script injection or direct API calls. */
++public final class Collection110 {
++    private static final Pattern PATH=Pattern.compile("/collections/([1-9][0-9]{0,14})/?");
++    private static final Pattern SHARE_URL=Pattern.compile("(?i)(?<![a-z0-9:/@._-])https://[^\\s<>()]+");
++    private static final Pattern TARGET=Pattern.compile("(/collections/[1-9][0-9]{0,14})[?]sort=(curated|most_viewed|most_followed|recent_updated)&page=([1-9][0-9]{0,9})(?:&genres=([0-9]{1,6}(?:(?:,|%2[cC])[0-9]{1,6}){0,31}))?");
++    private Collection110() {}
++    public static String id(String text) {
++        if (text==null) return null;
++        try {
++            URI u=URI.create(text.trim());
++            String host=u.getHost();
++            if (!"https".equalsIgnoreCase(u.getScheme()) || u.getRawUserInfo()!=null
++                || (u.getPort()!=-1 && u.getPort()!=443)
++                || !("comix.to".equalsIgnoreCase(host)||"www.comix.to".equalsIgnoreCase(host)
++                    ||"comix.ws".equalsIgnoreCase(host)||"www.comix.ws".equalsIgnoreCase(host))) return null;
++            Matcher m=PATH.matcher(u.getRawPath());
++            return m.matches()?m.group(1):null;
++        } catch(IllegalArgumentException bad) {return null;}
++    }
++
++    public static String sharedLink(CharSequence text) {
++        if (text==null || text.length()>8192) return null;
++        String raw=text.toString().trim();
++        if (id(raw)!=null) return raw;
++        Matcher matches=SHARE_URL.matcher(raw);
++        String selected=null;
++        while(matches.find()) {
++            String candidate=matches.group();
++            if (id(candidate)==null) continue;
++            if (selected!=null && !id(selected).equals(id(candidate))) return null;
++            if (selected==null) selected=candidate;
++        }
++        return selected;
++    }
++
++    public static String request(String query, String field, String base, int page) {
++        String id=id(query);
++        if (id==null && field!=null && !field.trim().isEmpty()) {
++            id=id(field);
++            if(id==null) throw new IllegalArgumentException("Paste a public HTTPS Comix collection link.");
++        }
++        if (id==null) return null;
++        if (!"https://comix.to".equals(base) && !"https://comix.ws".equals(base))
++            throw new IllegalArgumentException("Select a supported Comix mirror.");
++        if (page<1) throw new IllegalArgumentException("Invalid collection page.");
++        return base+"/collections/"+id+"?sort=curated&page="+page;
++    }
++
++    public static String script(String target, String send) {
++        Matcher m=TARGET.matcher(target);
++        if (!m.matches() || !send.matches("[A-Za-z_$][A-Za-z0-9_$]*"))
++            throw new IllegalArgumentException("Invalid collection search.");
++        String genres=m.group(4)==null?"":m.group(4).replace("%2C",",").replace("%2c",",");
++        return "(function(){if(location.pathname!=='"+m.group(1)+"')return null;"
++            +"const q=new URLSearchParams(location.search),page=Number(q.get('page')||1);"
++            +"if(page!=="+m.group(3)+"||(q.get('sort')||'curated')!=='"+m.group(2)+"'"
++            +"||(q.get('genres')||'')!=='"+genres+"')return null;"
++            +"let detail;try{const raw=JSON.parse(document.querySelector('#initial-data').textContent);"
++            +"detail=raw.queries[JSON.stringify(['collections','detail',Number(location.pathname.split('/')[2])])];}catch(e){return null;}"
++            +"if(!detail||detail.isPublic!==true||!Number.isSafeInteger(detail.itemCount)||detail.itemCount<0)return null;"
++            +"const countNode=document.querySelector('.cdp__list .list-count strong');"
++            +"const shown=countNode?.textContent?.replace(/[^0-9]/g,'');"
++            +"const filtered='"+genres+"'.length>0;"
++            +"if(filtered&&!shown&&!document.querySelector('.cdp__list .cdp-empty'))return null;"
++            +"const count=shown?Number(shown):filtered?0:detail.itemCount;"
++            +"if(!Number.isSafeInteger(count)||count<0)return null;"
++            +"const lastPage=Math.max(1,Math.ceil(count/28));"
++            +"const required=Math.max(0,Math.min(28,count-(page-1)*28));"
++            +"const items=[],seen=new Set();"
++            +"for(const a of document.querySelectorAll('.cdp__list .list-grid a[href^=\"/title/\"]')){"
++            +"const href=a.getAttribute('href');const m=/^\\/title\\/([a-z0-9]+)-[^/?#]+$/i.exec(href);"
++            +"if(!m||seen.has(m[1]))continue;"
++            +"const img=a.querySelector('img')||a.closest('.list-row')?.querySelector('img');"
++            +"const label=a.querySelector('.card__title')||a.querySelector('[title]');"
++            +"const title=(label?.getAttribute('title')||label?.textContent||img?.alt||a.textContent||'').trim();"
++            +"if(!title)continue;let cover=null;try{const u=new URL(img?.getAttribute('src')||'',location.origin);"
++            +"if(img?.getAttribute('src')&&u.protocol==='https:')cover=u.href;}catch(e){}"
++            +"seen.add(m[1]);items.push({hid:m[1],title,url:href,poster:cover?{small:cover,medium:cover,large:cover}:null});"
++            +"}if(items.length!==required)return null;"
++            +"const payload=JSON.stringify({result:{items,meta:{page,lastPage,hasNext:page<lastPage}}});"
++            +"return payload;})();";
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/CollectionLoader116.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/CollectionLoader116.kt
+new file mode 100644
+index 0000000..b126944
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/CollectionLoader116.kt
+@@ -0,0 +1,34 @@
++package eu.kanade.tachiyomi.extension.en.comix
++
++import eu.kanade.tachiyomi.source.model.MangasPage
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
++import keiyoushi.utils.runWebView
++import keiyoushi.utils.parseAs
++import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
++
++internal fun interface CollectionLoader116 {
++    suspend fun read(url: HttpUrl): MangasPage
++}
++
++internal suspend fun loadCollection116(plan: Collections113.Plan): MangasPage {
++    val loader = CollectionLoader116 { url ->
++        val target = url.encodedPath + "?" + url.encodedQuery
++        val js = "location.origin === " + org.json.JSONObject.quote("${url.scheme}://${url.host}") + " ? " + comix.test.Collection110.script(target,"unused").removeSuffix(";") + " : null"
++        val raw = runWebView<String> {
++            javaScriptEnabled = true
++            domStorageEnabled = true
++            blockImages = true
++            poll { evaluateJs(js) { value ->
++                if (value.startsWith("\"")) resolve(value.parseAs<String>())
++            } }
++            loadUrl(url.toString())
++        }
++        val result = raw.parseAs<ApiResponse<MangaItems>>().result
++        MangasPage(result.items.map { it.toBasicSManga(plan.base.toHttpUrl()) }, result.meta.page < result.meta.lastPage)
++    }
++    return suspendCoroutineUninterceptedOrReturn { cont ->
++        @Suppress("UNCHECKED_CAST")
++        Collections113.load(loader, plan, cont as kotlin.coroutines.Continuation<Any>)
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collections113.java b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collections113.java
+new file mode 100644
+index 0000000..6405514
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Collections113.java
+@@ -0,0 +1,220 @@
++package eu.kanade.tachiyomi.extension.en.comix;
++import comix.test.Collection110;
++import eu.kanade.tachiyomi.source.model.Filter;
++import eu.kanade.tachiyomi.source.model.FilterList;
++import eu.kanade.tachiyomi.source.model.MangasPage;
++import eu.kanade.tachiyomi.source.model.SManga;
++import kotlin.ResultKt;
++import kotlin.coroutines.Continuation;
++import kotlin.coroutines.CoroutineContext;
++import kotlin.coroutines.intrinsics.IntrinsicsKt;
++import okhttp3.HttpUrl;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** Collection filters share the source's existing public-page loader. */
++public final class Collections113 extends Filter.Group<Filter<?>> {
++    private static final int PAGE_SIZE=28;
++    private static final int LIMIT=200;
++    private static final Pattern TITLE_ID=Pattern.compile("^/(?:title/)?([A-Za-z0-9]+)(?:-[^/?#]+)?$");
++    private static final long TTL=3*60_000L;
++    private static final String[] SORT={"curated","most_viewed","most_followed","recent_updated"};
++    private static final String[][] GENRES={
++        {"Action","6"},
++        {"Adult","87264"},
++        {"Adventure","7"},
++        {"Boys Love","8"},
++        {"Comedy","9"},
++        {"Crime","10"},
++        {"Drama","11"},
++        {"Ecchi","87265"},
++        {"Fantasy","12"},
++        {"Girls Love","13"},
++        {"Harem","40"},
++        {"Hentai","87266"},
++        {"Historical","14"},
++        {"Horror","15"},
++        {"Isekai","16"},
++        {"Magical Girls","17"},
++        {"Mature","87267"},
++        {"Mecha","18"},
++        {"Medical","19"},
++        {"Mystery","20"},
++        {"Philosophical","21"},
++        {"Psychological","22"},
++        {"Romance","23"},
++        {"Sci-Fi","24"},
++        {"Slice of Life","25"},
++        {"Smut","87268"},
++        {"Sports","26"},
++        {"Superhero","27"},
++        {"Thriller","28"},
++        {"Tragedy","29"},
++        {"Wuxia","30"},
++    };
++    private static final Map<String,State> CACHE=new LinkedHashMap<>(4,0.75f,true);
++
++    private static final class Sort extends Filter.Select<String> {
++        Sort(){super("Collection sort",new String[]{"Curated (author’s order)","Most viewed","Most followed","Recently updated"},0);}
++    }
++    static final class Link extends Filter.Text { Link(){super("Collection link","");} }
++    static final class Genre extends Filter.TriState {
++        final String a; Genre(String name,String value){super(name,0);a=value;}
++    }
++    public Collections113(){super("Collections",fields());}
++    private static List<Filter<?>> fields(){
++        List<Filter<?>> items=new ArrayList<>();
++        items.add(new Link());
++        items.add(new Sort());
++        for(String[] g:GENRES)items.add(new Genre(g[0],g[1]));
++        return items;
++    }
++
++    public static final class Plan {
++        final String base, id, sort;
++        final int page;
++        final List<String> includes, excludes;
++        Plan(String base,String id,String sort,int page,List<String> includes,List<String> excludes) {
++            this.base=base;this.id=id;this.sort=sort;this.page=page;this.includes=includes;this.excludes=excludes;
++        }
++        String url(int p, String exclude) {
++            List<String> genres=new ArrayList<>(includes);
++            if(exclude!=null&&!genres.contains(exclude))genres.add(exclude);
++            String selected=String.join("%2C",genres);
++            return base+"/collections/"+id+"?sort="+sort+"&page="+p+(selected.isEmpty()?"":"&genres="+selected);
++        }
++        String key(){return url(1,null)+"\n"+String.join(",",excludes);}
++    }
++
++    public static Plan plan(String base,int page,String query,FilterList filters) {
++        String id=Collection110.id(query),link=null,sort=SORT[0];
++        List<String> in=new ArrayList<>(),out=new ArrayList<>();
++        for(Filter<?> f:filters)if(f instanceof Collections113){
++            for(Filter<?> item:((Collections113)f).getState()){
++                if(item instanceof Link)link=((Link)item).getState();
++                else if(item instanceof Sort){
++                    int i=((Sort)item).getState();
++                    if(i>=0&&i<SORT.length)sort=SORT[i];
++                }else if(item instanceof Genre){
++                    Genre g=(Genre)item;
++                    if(g.getState()==1)in.add(g.a);
++                    else if(g.getState()==2)out.add(g.a);
++                }
++            }
++            break;
++        }
++        if(id==null&&link!=null&&!link.trim().isEmpty()){
++            id=Collection110.id(link);
++            if(id==null)throw new IllegalArgumentException("Paste a public HTTPS Comix collection link.");
++        }
++        if(id==null)return null;
++
++        if(!Arrays.asList("https://comix.to","https://comix.ws").contains(base)||page<1)
++            throw new IllegalArgumentException("Invalid collection search.");
++        return new Plan(base,id,sort,page,in,out);
++    }
++
++    public static Object load(CollectionLoader116 owner,Plan plan,Continuation<Object> done){
++        if(plan.excludes.isEmpty())
++            return owner.read(HttpUrl.Companion.get(plan.url(plan.page,null)),done);
++        return new Walk(owner,plan,done).advance(null);
++    }
++
++    private static final class State {
++        final Set<String> excluded=new HashSet<>(),seen=new HashSet<>();
++        final List<SManga> survivors=new ArrayList<>();
++        int exclusion, matchPage=1, basePage=1;
++        boolean exhausted;
++        long saved;
++        State(){}
++        State(State other){
++            excluded.addAll(other.excluded);seen.addAll(other.seen);survivors.addAll(other.survivors);
++            exclusion=other.exclusion;matchPage=other.matchPage;basePage=other.basePage;
++            exhausted=other.exhausted;
++        }
++    }
++
++    private static String keyOf(SManga m) {
++        // The same source maps both result sets to its canonical manga URL.
++        String url=m.getUrl();
++        if(url==null||url.isEmpty())throw new IllegalStateException("Comix returned a title without a URL.");
++        Matcher mId=TITLE_ID.matcher(url);
++        return mId.matches()?mId.group(1):url;
++    }
++
++    private static final class Walk implements Continuation<Object> {
++        final CollectionLoader116 owner;
++        final Plan plan;
++        final Continuation<Object> done;
++        final State state;
++        final int start,end;
++        final String key;
++        int requests;
++        Walk(CollectionLoader116 owner,Plan plan,Continuation<Object> done){
++            this.owner=owner;this.plan=plan;this.done=done;key=plan.key();
++            if(plan.page>LIMIT) throw limit();
++            start=(plan.page-1)*PAGE_SIZE;end=start+PAGE_SIZE;
++            synchronized(CACHE){
++                State hit=plan.page==1?null:CACHE.get(key);
++                state=hit!=null&&System.currentTimeMillis()-hit.saved<TTL?new State(hit):new State();
++            }
++        }
++        @Override public CoroutineContext getContext(){return done.getContext();}
++        @Override public void resumeWith(Object result){
++            Object next;
++            try{ResultKt.throwOnFailure(result);next=advance((MangasPage)result);}
++            catch(Throwable failure){next=ResultKt.createFailure(failure);}
++            if(next!=IntrinsicsKt.getCOROUTINE_SUSPENDED())done.resumeWith(next);
++        }
++        private void take(MangasPage mp){
++            if(state.exclusion<plan.excludes.size()){
++                for(SManga m:mp.getMangas())state.excluded.add(keyOf(m));
++                if(mp.getHasNextPage())state.matchPage++;
++                else {state.exclusion++;state.matchPage=1;}
++            }else{
++                for(SManga m:mp.getMangas()){
++                    String id=keyOf(m);
++                    if(!state.excluded.contains(id)&&state.seen.add(id))state.survivors.add(m);
++                }
++                state.basePage++;
++                state.exhausted=!mp.getHasNextPage();
++            }
++        }
++        private MangasPage finish(){
++            synchronized(CACHE){
++                state.saved=System.currentTimeMillis();CACHE.put(key,state);
++                while(CACHE.size()>3)CACHE.remove(CACHE.keySet().iterator().next());
++            }
++            int from=Math.min(start,state.survivors.size()),to=Math.min(end,state.survivors.size());
++            return new MangasPage(new ArrayList<>(state.survivors.subList(from,to)),state.survivors.size()>end);
++        }
++        Object advance(MangasPage response){
++            while(true){
++                if(response!=null)take(response);
++                String url;
++                if(state.exclusion<plan.excludes.size()){
++                    if(state.matchPage>LIMIT)throw limit();
++                    url=plan.url(state.matchPage,plan.excludes.get(state.exclusion));
++                }else{
++                    if(state.exhausted||state.survivors.size()>end)return finish();
++                    if(state.basePage>LIMIT)throw limit();
++                    url=plan.url(state.basePage,null);
++                }
++                if(++requests>LIMIT)throw limit();
++                Object result=owner.read(HttpUrl.Companion.get(url),this);
++                if(result==IntrinsicsKt.getCOROUTINE_SUSPENDED())return result;
++                response=(MangasPage)result;
++            }
++        }
++    }
++    private static IllegalStateException limit(){
++        return new IllegalStateException("This collection is too large for exclusion. Narrow the included genres first.");
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
+index 1eb8cce..92b6db0 100644
+--- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Comix.kt
+@@ -83,13 +83,13 @@ abstract class Comix :
+ 
+     private val apiUrl get() = "$baseUrl/api/v1".toHttpUrl()
+ 
+-    private class RequestPacer(private val minGapMs: Long, private val maxGapMs: Long) {
++    private class RequestPacer {
+         private var next = TimeSource.Monotonic.markNow()
+ 
+-        suspend fun waitForSlot() {
++        suspend fun waitForSlot(minGapMs: Long, maxGapMs: Long) {
+             val wait = synchronized(this) {
+                 val start = maxOf(TimeSource.Monotonic.markNow(), next)
+-                next = start + Random.nextLong(minGapMs, maxGapMs).milliseconds
++                next = start + (if (minGapMs == maxGapMs) minGapMs else Random.nextLong(minGapMs, maxGapMs)).milliseconds
+                 -start.elapsedNow()
+             }
+             if (wait.isPositive()) delay(wait)
+@@ -219,7 +219,17 @@ abstract class Comix :
+         return MangasPage(mangaList, result.meta.page < result.meta.lastPage)
+     }
+ 
++    override suspend fun getSearchUrl(url: HttpUrl, page: Int, filters: FilterList): MangasPage {
++        if (comix.test.Collection110.id(url.toString()) != null || BrowseLinks114.browsePath(url.toString(), page) != null)
++            return getSearchMangaList(page, url.toString(), filters)
++        return super.getSearchUrl(url, page, filters)
++    }
++
+     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
++        val plan = Collections113.plan(baseUrl, page, query, filters)
++        if (plan != null) return loadCollection116(plan)
++        val link = BrowseLinks114.browsePath(query, page)
++        val keyword = if (link == null) query else BrowseLinks114.keyword(query)
+         val authorIds = resolveTagIdsForNames("author", filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state.names())
+         val artistIds = resolveTagIdsForNames("artist", filters.firstInstanceOrNull<Filters.ArtistFilter>()?.state.names())
+         val (includedTags, excludedTags) = filters.firstInstanceOrNull<Filters.TagsFilter>()?.state.names()
+@@ -235,7 +245,7 @@ abstract class Comix :
+                     .filterNot { it is Filters.RequiresTermSelection && !hasTermSelection }
+                     .forEach {
+                         if (it is Filters.QueryAwareFilter) {
+-                            it.addToUri(this, query)
++                            it.addToUri(this, keyword)
+                         } else {
+                             it.addToUri(this)
+                         }
+@@ -246,14 +256,16 @@ abstract class Comix :
+                 tagIds.forEach { addQueryParameter("genres_in[]", it) }
+                 excludedTagIds.forEach { addQueryParameter("genres_ex[]", it) }
+ 
+-                if (query.isNotBlank()) {
+-                    addQueryParameter("keyword", query)
++                if (keyword.isNotBlank()) {
++                    addQueryParameter("keyword", keyword)
+                 }
+ 
+                 addQueryParameter("page", page.toString())
+             }.build()
+ 
+-        return getMangaList(url)
++        if (link == null) return getMangaList(url)
++        val siteLink = (baseUrl + link).toHttpUrl()
++        return mergeBrowse116(url, siteLink)?.let { getMangaList(it) } ?: browsePage116(url, siteLink)
+     }
+ 
+     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+@@ -302,12 +314,17 @@ abstract class Comix :
+         chapters: List<SChapter>,
+         fetchDetails: Boolean,
+         fetchChapters: Boolean,
+-    ) = SMangaUpdate(
+-        manga = { if (fetchDetails) parseMangaDetails(getMangaDetail(manga)) else manga },
+-        chapters = { if (fetchChapters) updateChapters(manga, chapters) else chapters },
+-    )
++    ): SMangaUpdate {
++        val lock = Mutex()
++        var detail: Manga? = null
++        suspend fun fresh(): Manga = lock.withLock { detail ?: getMangaDetail(manga).also { detail = it } }
++        return SMangaUpdate(
++            manga = { if (fetchDetails) parseMangaDetails(fresh()) else manga },
++            chapters = { if (fetchChapters) updateChapters(manga, chapters) { fresh() } else chapters },
++        )
++    }
+ 
+-    private suspend fun updateChapters(manga: SManga, chapters: List<SChapter>): List<SChapter> {
++    private suspend fun updateChapters(manga: SManga, chapters: List<SChapter>, fresh: suspend () -> Manga): List<SChapter> {
+         val deduplicateChapters = preferences.deduplicateChapters()
+         val blockedGroups = preferences.blockedGroups()
+         val blockedGroupsSignature = blockedGroups.sorted().joinToString(",")
+@@ -315,27 +332,58 @@ abstract class Comix :
+         val fetchUntilKnown = listMemo[CHAPTER_LIST_DEDUPLICATED_MEMO]?.booleanOrNull == deduplicateChapters &&
+             listMemo[CHAPTER_LIST_BLOCKED_GROUPS_MEMO]?.string == blockedGroupsSignature &&
+             listMemo[CHAPTER_DATA_VERSION_MEMO]?.int == CHAPTER_DATA_VERSION
+-        val knownIds = if (fetchUntilKnown) chapters.mapNotNull { it.chapterId() }.toSet() else emptySet()
+-
+-        val knownDates = chapters.mapNotNull { chapter ->
+-            chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
+-        }.toMap()
+-        val fetched = getChapterList(manga, knownIds, refreshing = chapters.isNotEmpty()).map { it.toSChapter() }.onEach { chapter ->
+-            chapter.chapterId()?.let(knownDates::get)?.let { chapter.date_upload = it }
+-        }
+-        val candidates = if (fetchUntilKnown) fetched + chapters else fetched
+-        return selectChapters(candidates, deduplicateChapters, blockedGroups).also { selected ->
+-            selected.firstOrNull()?.apply {
+-                memo = buildJsonObject {
+-                    memo.forEach { (key, value) -> put(key, value) }
+-                    put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
+-                    put(CHAPTER_LIST_BLOCKED_GROUPS_MEMO, blockedGroupsSignature)
+-                    put(CHAPTER_DATA_VERSION_MEMO, CHAPTER_DATA_VERSION)
++        val fast = preferences.getBoolean("pref_fetch_chapters_until_known", true)
++        val start = System.currentTimeMillis()
++        val checkpoint = listMemo["comixtestChecked"]?.string?.toLongOrNull() ?: 0L
++        val ids = if (fast) chapters.mapNotNull { it.chapterId() }.toSet() else emptySet()
++        val intact = fast && fetchUntilKnown && ids.isNotEmpty() && ids.size == chapters.size &&
++            listMemo["comixtestCount"]?.int == ids.size && listMemo["comixtestFingerprint"]?.string == fingerprint(ids)
++        val trace = RefreshTrace116.begin()
++        try {
++            if (intact && checkpoint in 1..start) {
++                val upper = FastPolicy116.latestPossible(fresh().chapterUpdatedAtFormatted, System.currentTimeMillis())
++                if (upper > 0L && upper < checkpoint) {
++                    trace?.finish("timestamp")
++                    return chapters
++                }
++            }
++            val merge = if (fast) intact else fetchUntilKnown
++            val knownIds = if (merge) chapters.mapNotNull { it.chapterId() }.toSet() else emptySet()
++
++            val knownDates = chapters.mapNotNull { chapter ->
++                chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
++            }.toMap()
++            val fetched = getChapterList(manga, knownIds, chapters.isNotEmpty(), fast, trace).map { it.toSChapter() }.onEach { chapter ->
++                chapter.chapterId()?.let(knownDates::get)?.let { chapter.date_upload = it }
++            }
++            val candidates = if (merge) fetched + chapters else fetched
++            return selectChapters(candidates, deduplicateChapters, blockedGroups).also { selected ->
++                selected.firstOrNull()?.apply {
++                    memo = buildJsonObject {
++                        memo.forEach { (key, value) -> if (!key.startsWith("comixtest")) put(key, value) }
++                        put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
++                        put(CHAPTER_LIST_BLOCKED_GROUPS_MEMO, blockedGroupsSignature)
++                        put(CHAPTER_DATA_VERSION_MEMO, CHAPTER_DATA_VERSION)
++                        if (fast) {
++                            put("comixtestChecked", start.toString())
++                            put("comixtestCount", selected.size)
++                            put("comixtestFingerprint", fingerprint(selected.mapNotNull { it.chapterId() }.toSet()))
++                        }
++                    }
+                 }
+             }
++        } catch (e: Exception) {
++            trace?.finish("error")
++            throw e
+         }
+     }
+ 
++    private fun fingerprint(ids: Set<Int>): String {
++        val md = java.security.MessageDigest.getInstance("SHA-256")
++        ids.sorted().forEach { for (shift in 24 downTo 0 step 8) md.update((it ushr shift).toByte()) }
++        return android.util.Base64.encodeToString(md.digest(), android.util.Base64.NO_WRAP)
++    }
++
+     private suspend fun getMangaDetail(manga: SManga): Manga = readApi<ApiResponse<Manga>>(mangaApi(manga).build(), getMangaUrl(manga)).result
+ 
+     private fun parseMangaDetails(detail: Manga): SManga = detail.toSManga(baseUrl.toHttpUrl())
+@@ -360,36 +408,67 @@ abstract class Comix :
+             ?.substringBefore("-chapter-")
+             ?.toIntOrNull()
+ 
+-    private suspend fun getChapterList(manga: SManga, knownIds: Set<Int>, refreshing: Boolean): List<Chapter> {
+-        val first = getChapterPage(manga, 1, refreshing)
++    private suspend fun getChapterList(manga: SManga, knownIds: Set<Int>, refreshing: Boolean, fast: Boolean, trace: RefreshTrace116?): List<Chapter> {
++        val batch = preferences.getString("comixtest_chapter_batch_size", "100")?.toIntOrNull()?.takeIf { it in setOf(20,30,40,50,75,100) } ?: 100
++        if (fast) {
++            val result = mutableListOf<Chapter>()
++            val walk = UpdatePager116(batch, knownIds.isNotEmpty())
++            while (true) {
++                val page = walk.page
++                val reply = getChapterPage(manga, page, refreshing, walk.size, true, trace)
++                check(reply.meta.page == page && (reply.meta.lastPage >= page || (page == 1 && reply.items.isEmpty() && reply.meta.lastPage == 0))) { "Invalid chapter pagination" }
++                check(reply.items.isNotEmpty() || page >= reply.meta.lastPage) { "Incomplete chapter page" }
++                result += reply.items
++                val overlap = reply.items.any { it.id in knownIds }
++                val next = walk.advance(overlap, reply.meta.lastPage)
++                if (next == 0) {
++                    trace?.finish(if (overlap) "known" else "full")
++                    return result
++                }
++                if (next == 2) result.clear()
++            }
++        }
++        val first = getChapterPage(manga, 1, refreshing, batch, false, trace)
+         val lastPage = first.meta.lastPage
+-        if (first.items.any { it.id in knownIds } || lastPage <= 1) return first.items
++        if (first.items.any { it.id in knownIds } || lastPage <= 1) { trace?.finish(if (first.items.any { it.id in knownIds }) "known" else "full"); return first.items }
+         if (!refreshing || hasSitePass()) {
+             val rest = coroutineScope {
+-                (2..lastPage).map { page -> async { getChapterPage(manga, page, refreshing = false).items } }.awaitAll()
++                (2..lastPage).map { page -> async { getChapterPage(manga, page, false, batch, false, trace).items } }.awaitAll()
+             }
++            trace?.finish("full")
+             return first.items + rest.flatten()
+         }
+         val chapters = first.items.toMutableList()
+         for (page in 2..lastPage) {
+-            val items = getChapterPage(manga, page, refreshing = true).items
++            val items = getChapterPage(manga, page, true, batch, false, trace).items
+             chapters += items
+-            if (items.any { it.id in knownIds }) break
++            if (items.any { it.id in knownIds }) { trace?.finish("known"); return chapters }
+         }
++        trace?.finish("full")
+         return chapters
+     }
+ 
+-    private suspend fun getChapterPage(manga: SManga, page: Int, refreshing: Boolean): ChapterItems {
+-        if (refreshing && !hasSitePass()) chapterListPacer.waitForSlot()
++    private suspend fun getChapterPage(manga: SManga, page: Int, refreshing: Boolean, size: Int, uploaded: Boolean, trace: RefreshTrace116?): ChapterItems {
++        val before = trace?.now() ?: 0L
++        if (refreshing && !hasSitePass()) {
++            val lo = gap("min", 2500)
++            val hi = gap("max", 5000)
++            chapterListPacer.waitForSlot(minOf(lo, hi), maxOf(lo, hi))
++        }
++        val sent = trace?.now() ?: 0L
+         val url = mangaApi(manga)
+             .addPathSegment("chapters")
+             .addQueryParameter("page", page.toString())
+-            .addQueryParameter("limit", CHAPTER_PAGE_LIMIT.toString())
+-            .addQueryParameter("order[number]", "desc")
++            .addQueryParameter("limit", size.toString())
++            .addQueryParameter(if (uploaded) "order[created_at]" else "order[number]", "desc")
+             .addQueryParameter("v", "0")
+             .addQueryParameter("w", "0")
+             .build()
+-        return readApi<ApiResponse<ChapterItems>>(url, getMangaUrl(manga)).result
++        try {
++            return readApi<ApiResponse<ChapterItems>>(url, getMangaUrl(manga)).result
++        } finally {
++            trace?.page(page, size, sent-before, trace.now()-sent)
++        }
+     }
+ 
+     private fun selectChapters(
+@@ -478,7 +557,27 @@ abstract class Comix :
+ 
+     override fun getFilterList(data: JsonElement?) = sourceFilters().getFilterList()
+ 
++    private fun gap(which: String, fallback: Long) = preferences.getString("comixtest_request_gap_" + which + "_ms", fallback.toString())
++        ?.toLongOrNull()?.coerceIn(0L, 30000L) ?: fallback
++
+     override fun setupPreferenceScreen(screen: PreferenceScreen) {
++        SwitchPreferenceCompat(screen.context).apply {
++            key = "pref_fetch_chapters_until_known"; title = "Fast Fetch"; setDefaultValue(true)
++            summary = "Skip unchanged lists; otherwise check newest uploads first."
++        }.let(screen::addPreference)
++        fun choice(k: String, label: String, values: List<Int>, default: Int) {
++            ListPreference(screen.context).apply {
++                key = k; title = label; summary = "%s"
++                entries = values.map(Int::toString).toTypedArray()
++                entryValues = entries; setDefaultValue(default.toString())
++            }.let(screen::addPreference)
++        }
++        choice("comixtest_chapter_batch_size", "Chapters per full page", listOf(20,30,40,50,75,100), 100)
++        RefreshTrace116.settings(screen)
++        val gaps = listOf(0,500,1000,2000,2500,3000,5000,7500,10000,15000,30000)
++        choice("comixtest_request_gap_min_ms", "Minimum paced refresh gap (ms)", gaps, 2500)
++        choice("comixtest_request_gap_max_ms", "Maximum paced refresh gap (ms)", gaps, 5000)
++        RefreshTrace116.settings(screen)
+         ListPreference(screen.context).apply {
+             key = PREF_CONTENT_RATING
+             title = "Content rating"
+@@ -548,7 +647,6 @@ abstract class Comix :
+             "pref_poster_quality",
+             "pref_default_types",
+             "pref_default_demographics",
+-            "pref_fetch_chapters_until_known",
+             "pref_alt_names_in_description",
+             "pref_show_extra_info",
+             "pref_show_tags_in_genres",
+@@ -556,7 +654,7 @@ abstract class Comix :
+         )
+ 
+         private const val DEFAULT_CONTENT_RATING = "suggestive"
+-        private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
++        private val chapterListPacer = RequestPacer()
+         private const val CHAPTER_PAGE_LIMIT = 100
+         private const val BROWSE_PAGE_LIMIT = 28
+         private const val BAD_GATEWAY_RETRY_MS = 5000L
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
+index f69b269..aa4979b 100644
+--- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Dto.kt
+@@ -35,6 +35,7 @@ class TagSearchHit(val id: Int, val label: String)
+ @Serializable
+ class Manga(
+     private val title: String,
++    val chapterUpdatedAtFormatted: String? = null,
+     private val altTitles: List<String> = emptyList(),
+     private val synopsis: String? = null,
+     private val type: String = "",
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/FastPolicy116.java b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/FastPolicy116.java
+new file mode 100644
+index 0000000..e8d6ed0
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/FastPolicy116.java
+@@ -0,0 +1,21 @@
++package eu.kanade.tachiyomi.extension.en.comix;
++
++import java.util.Calendar;
++import java.util.Locale;
++import java.util.regex.*;
++
++public final class FastPolicy116 {
++    private static final Pattern AGE = Pattern.compile("^(\\d{1,4})\\s*(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|mos|months?|y|yrs?|years?)(?: ago)?$");
++    public static long latestPossible(String age, long now) {
++        if (age == null) return 0;
++        Matcher m = AGE.matcher(age.trim().toLowerCase(Locale.ROOT));
++        if (!m.matches()) return 0;
++        int n = Math.max(0, Integer.parseInt(m.group(1))-1);
++        String u=m.group(2);
++        int field=u.startsWith("mo")?Calendar.MONTH:u.startsWith("m")?Calendar.MINUTE:
++            u.startsWith("s")?Calendar.SECOND:u.startsWith("h")?Calendar.HOUR_OF_DAY:
++            u.startsWith("d")?Calendar.DATE:u.startsWith("w")?Calendar.WEEK_OF_YEAR:Calendar.YEAR;
++        Calendar c=Calendar.getInstance(); c.setTimeInMillis(now); c.add(field,-n);
++        return c.getTimeInMillis();
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Filters.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Filters.kt
+index 0964d67..d394efc 100644
+--- a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Filters.kt
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/Filters.kt
+@@ -143,6 +143,7 @@ class Filters(
+         Filter.Header("Author / Artist — comma separated"),
+         AuthorFilter(),
+         ArtistFilter(),
++        Collections113(),
+     )
+ 
+     private open class UriPartFilter(
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/RefreshTrace116.kt b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/RefreshTrace116.kt
+new file mode 100644
+index 0000000..f91c831
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/RefreshTrace116.kt
+@@ -0,0 +1,41 @@
++package eu.kanade.tachiyomi.extension.en.comix
++
++import android.os.SystemClock
++import androidx.preference.Preference
++import androidx.preference.PreferenceScreen
++import android.content.ClipboardManager
++import android.content.ClipData
++
++internal class RefreshTrace116 private constructor(private val run: Long, private val generation: Long) {
++    private val start = SystemClock.elapsedRealtime()
++    fun now() = SystemClock.elapsedRealtime()
++    fun page(n: Int, size: Int, wait: Long, call: Long) = line("page=$n limit=$size waitMs=$wait callMs=$call")
++    fun finish(reason: String) = line("end=$reason totalMs=${SystemClock.elapsedRealtime()-start}")
++    private fun line(value: String) = synchronized(lock) {
++        if (until == generation && SystemClock.elapsedRealtime() < until) {
++            if (rows.size == 512) rows.removeFirst()
++            rows.addLast("run=$run $value")
++        }
++    }
++    companion object {
++        private val rows = java.util.ArrayDeque<String>()
++        private val lock = Any()
++        @Volatile private var until = 0L
++        private var serial = 0L
++        fun begin(): RefreshTrace116? = if (until == 0L || SystemClock.elapsedRealtime() >= until) null else synchronized(lock) { RefreshTrace116(++serial, until) }
++        fun settings(screen: PreferenceScreen) {
++            Preference(screen.context).apply {
++                title = "Start refresh diagnostics (10 minutes)"
++                setOnPreferenceClickListener { synchronized(lock) { rows.clear(); until = SystemClock.elapsedRealtime()+600000L }; true }
++            }.let(screen::addPreference)
++            Preference(screen.context).apply {
++                title = "Copy refresh diagnostics and stop"
++                setOnPreferenceClickListener {
++                    val out = synchronized(lock) { until=0L; rows.joinToString("\n") }
++                    (context.getSystemService("clipboard") as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Comix diagnostics",out))
++                    true
++                }
++            }.let(screen::addPreference)
++        }
++    }
++}
+diff --git a/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/UpdatePager116.java b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/UpdatePager116.java
+new file mode 100644
+index 0000000..d945992
+--- /dev/null
++++ b/src/en/comix/src/eu/kanade/tachiyomi/extension/en/comix/UpdatePager116.java
+@@ -0,0 +1,15 @@
++package eu.kanade.tachiyomi.extension.en.comix;
++/** Sequential upload-ordered walk. A page number never crosses a size change. */
++final class UpdatePager116 {
++    final int fullSize;
++    int size, page=1;
++    UpdatePager116(int fullSize, boolean hasKnown) {
++        this.fullSize=fullSize; size=hasKnown?20:fullSize;
++    }
++    // 0: done, 1: append next page, 2: replace probe with full-size page one.
++    int advance(boolean overlap, int lastPage) {
++        if (overlap || page >= lastPage) return 0;
++        if (size != fullSize) { size=fullSize; return 2; }
++        page++; return 1;
++    }
++}
