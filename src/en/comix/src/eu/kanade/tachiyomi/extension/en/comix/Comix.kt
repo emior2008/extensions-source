@@ -36,7 +36,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -47,9 +49,6 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.random.Random
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.TimeSource
 
 @Source
 abstract class Comix :
@@ -68,7 +67,7 @@ abstract class Comix :
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?) = size > TAG_ID_CACHE_SIZE
     }
 
-    private val siteKeys = SiteKeys({ baseUrl }) { url, fetch -> client.get(url, fetch).body.string() }
+    private val siteKeys = SiteKeys({ baseUrl }, ::fetchSitePage)
 
     private val captchaMutex = Mutex()
     private val captchaSolves = AtomicInteger()
@@ -82,19 +81,6 @@ abstract class Comix :
     private val baseUrlHost get() = baseUrl.toHttpUrl().host
 
     private val apiUrl get() = "$baseUrl/api/v1".toHttpUrl()
-
-    private class RequestPacer(private val minGapMs: Long, private val maxGapMs: Long) {
-        private var next = TimeSource.Monotonic.markNow()
-
-        suspend fun waitForSlot() {
-            val wait = synchronized(this) {
-                val start = maxOf(TimeSource.Monotonic.markNow(), next)
-                next = start + Random.nextLong(minGapMs, maxGapMs).milliseconds
-                -start.elapsedNow()
-            }
-            if (wait.isPositive()) delay(wait)
-        }
-    }
 
     private fun hasSitePass() = client.cookieJar.loadForRequest(apiUrl).any { it.name == WAF_PASS_COOKIE }
 
@@ -176,6 +162,16 @@ abstract class Comix :
         throw HttpException(response.code)
     }
 
+    private suspend fun fetchSitePage(url: HttpUrl, fetch: Fetch, retried: Boolean = false): String {
+        val solvesBefore = captchaSolves.get()
+        val response = client.get(url, fetch)
+        if (response.request.url.encodedPath != WAF_CHALLENGE_PATH) return response.body.string()
+        response.close()
+        if (retried) throw Exception(SITE_CHECK_ERROR)
+        passSiteCheck(solvesBefore)
+        return fetchSitePage(url, fetch, retried = true)
+    }
+
     private suspend fun passSiteCheck(solvesBefore: Int) = captchaMutex.withLock {
         if (captchaSolves.get() != solvesBefore) return@withLock
         val challengeUrl = baseUrl.toHttpUrl().resolve(WAF_CHALLENGE_PATH)!!
@@ -220,6 +216,11 @@ abstract class Comix :
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        CollectionSearch.plan(baseUrl, page, query, filters)?.let { plan ->
+            return CollectionSearch.load(plan) { url -> fetchSitePage(url, Fetch.DOCUMENT) }
+        }
+        val browseLink = BrowseLinks.parse(query)
+        val keyword = browseLink?.keyword ?: query
         val authorIds = resolveTagIdsForNames("author", filters.firstInstanceOrNull<Filters.AuthorFilter>()?.state.names())
         val artistIds = resolveTagIdsForNames("artist", filters.firstInstanceOrNull<Filters.ArtistFilter>()?.state.names())
         val (includedTags, excludedTags) = filters.firstInstanceOrNull<Filters.TagsFilter>()?.state.names()
@@ -235,7 +236,7 @@ abstract class Comix :
                     .filterNot { it is Filters.RequiresTermSelection && !hasTermSelection }
                     .forEach {
                         if (it is Filters.QueryAwareFilter) {
-                            it.addToUri(this, query)
+                            it.addToUri(this, keyword)
                         } else {
                             it.addToUri(this)
                         }
@@ -246,14 +247,14 @@ abstract class Comix :
                 tagIds.forEach { addQueryParameter("genres_in[]", it) }
                 excludedTagIds.forEach { addQueryParameter("genres_ex[]", it) }
 
-                if (query.isNotBlank()) {
-                    addQueryParameter("keyword", query)
+                if (keyword.isNotBlank()) {
+                    addQueryParameter("keyword", keyword.trim())
                 }
 
                 addQueryParameter("page", page.toString())
             }.build()
 
-        return getMangaList(url)
+        return getMangaList(browseLink?.let { BrowseLinks.merge(url, it) } ?: url)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -302,20 +303,36 @@ abstract class Comix :
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ) = SMangaUpdate(
-        manga = { if (fetchDetails) parseMangaDetails(getMangaDetail(manga)) else manga },
-        chapters = { if (fetchChapters) updateChapters(manga, chapters) else chapters },
-    )
+    ): SMangaUpdate {
+        // The details and the fast-fetch check can both need the series page; load it once.
+        val detailLock = Mutex()
+        var cached: Manga? = null
+        val detail: suspend () -> Manga = {
+            detailLock.withLock { cached ?: getMangaDetail(manga).also { cached = it } }
+        }
+        return SMangaUpdate(
+            manga = { if (fetchDetails) parseMangaDetails(detail()) else manga },
+            chapters = { if (fetchChapters) updateChapters(manga, chapters, detail) else chapters },
+        )
+    }
 
-    private suspend fun updateChapters(manga: SManga, chapters: List<SChapter>): List<SChapter> {
+    private suspend fun updateChapters(manga: SManga, chapters: List<SChapter>, detail: suspend () -> Manga): List<SChapter> {
         val deduplicateChapters = preferences.deduplicateChapters()
         val blockedGroups = preferences.blockedGroups()
         val blockedGroupsSignature = blockedGroups.sorted().joinToString(",")
+        val uploadSort = FetchPrefs.uploadSort(preferences)
         val listMemo = chapters.firstOrNull()?.memo?.takeIf { CHAPTER_LIST_DEDUPLICATED_MEMO in it } ?: manga.memo
         val fetchUntilKnown = listMemo[CHAPTER_LIST_DEDUPLICATED_MEMO]?.booleanOrNull == deduplicateChapters &&
             listMemo[CHAPTER_LIST_BLOCKED_GROUPS_MEMO]?.string == blockedGroupsSignature &&
+            listMemo[CHAPTER_LIST_SORT_MEMO]?.booleanOrNull == uploadSort &&
             listMemo[CHAPTER_DATA_VERSION_MEMO]?.int == CHAPTER_DATA_VERSION
         val knownIds = if (fetchUntilKnown) chapters.mapNotNull { it.chapterId() }.toSet() else emptySet()
+
+        // Fast fetch: nothing was uploaded since the last fetch, so keep the stored list.
+        if (fetchUntilKnown && chapters.isNotEmpty() && FetchPrefs.fastSkip(preferences)) {
+            val fetchedAt = (listMemo[CHAPTER_FETCHED_AT_MEMO] as? JsonPrimitive)?.longOrNull
+            if (fetchedAt != null && nothingNewSince(fetchedAt, detail())) return chapters
+        }
 
         val knownDates = chapters.mapNotNull { chapter ->
             chapter.chapterId()?.let { it to chapter.date_upload }?.takeIf { it.second > 0 }
@@ -324,16 +341,29 @@ abstract class Comix :
             chapter.chapterId()?.let(knownDates::get)?.let { chapter.date_upload = it }
         }
         val candidates = if (fetchUntilKnown) fetched + chapters else fetched
+        val fetchedAtNow = System.currentTimeMillis()
         return selectChapters(candidates, deduplicateChapters, blockedGroups).also { selected ->
             selected.firstOrNull()?.apply {
                 memo = buildJsonObject {
                     memo.forEach { (key, value) -> put(key, value) }
                     put(CHAPTER_LIST_DEDUPLICATED_MEMO, deduplicateChapters)
                     put(CHAPTER_LIST_BLOCKED_GROUPS_MEMO, blockedGroupsSignature)
+                    put(CHAPTER_LIST_SORT_MEMO, uploadSort)
                     put(CHAPTER_DATA_VERSION_MEMO, CHAPTER_DATA_VERSION)
+                    put(CHAPTER_FETCHED_AT_MEMO, fetchedAtNow)
                 }
             }
         }
+    }
+
+    /**
+     * The "-1 rule": the site labels the newest upload like "3h ago", rounded down. The label is
+     * counted one unit newer (amount minus one) before comparing with the last fetch time, so an
+     * upload close to the fetch is never treated as already seen. Unknown labels never skip.
+     */
+    private fun nothingNewSince(fetchedAt: Long, detail: Manga): Boolean {
+        val upload = parseRelativeDate(detail.latestUploadLabel(), conservative = true)
+        return upload > 0 && upload <= fetchedAt
     }
 
     private suspend fun getMangaDetail(manga: SManga): Manga = readApi<ApiResponse<Manga>>(mangaApi(manga).build(), getMangaUrl(manga)).result
@@ -361,31 +391,75 @@ abstract class Comix :
             ?.toIntOrNull()
 
     private suspend fun getChapterList(manga: SManga, knownIds: Set<Int>, refreshing: Boolean): List<Chapter> {
-        val first = getChapterPage(manga, 1, refreshing)
+        val uploadSort = FetchPrefs.uploadSort(preferences)
+        val batch = FetchPrefs.batch(preferences)
+        val pacing = PacingSettings.read(preferences)
+        val series = manga.url.removePrefix("/").substringBefore('-')
+        val paced = refreshing && !hasSitePass()
+        var firstRequest = true
+
+        suspend fun fetch(page: Int, limit: Int, wait: Boolean): ChapterItems {
+            if (wait) {
+                val isFirst = firstRequest && page == 1
+                val immediate = isFirst && (pacing.noFirstPage || (uploadSort && pacing.noFirstUpload))
+                ChapterPacer.await(series, pacing, immediate)
+            }
+            firstRequest = false
+            return getChapterPage(manga, page, limit, uploadSort)
+        }
+
+        // Small update probe: a short first page usually reaches a known chapter.
+        if (knownIds.isNotEmpty() && batch > CHAPTER_PROBE_LIMIT) {
+            val probe = fetch(1, CHAPTER_PROBE_LIMIT, paced)
+            if (probe.items.any { it.id in knownIds }) return probe.items
+        }
+
+        val first = fetch(1, batch, paced)
         val lastPage = first.meta.lastPage
         if (first.items.any { it.id in knownIds } || lastPage <= 1) return first.items
-        if (!refreshing || hasSitePass()) {
-            val rest = coroutineScope {
-                (2..lastPage).map { page -> async { getChapterPage(manga, page, refreshing = false).items } }.awaitAll()
+
+        val pages = mutableListOf(first)
+        if (!paced) {
+            pages += coroutineScope {
+                (2..lastPage).map { page -> async { fetch(page, batch, false) } }.awaitAll()
             }
-            return first.items + rest.flatten()
+        } else {
+            for (page in 2..lastPage) {
+                val result = fetch(page, batch, true)
+                pages += result
+                if (result.items.any { it.id in knownIds }) break
+            }
         }
-        val chapters = first.items.toMutableList()
-        for (page in 2..lastPage) {
-            val items = getChapterPage(manga, page, refreshing = true).items
-            chapters += items
-            if (items.any { it.id in knownIds }) break
+        val chapters = pages.flatMap { it.items }.distinctBy { it.id }.toMutableList()
+        if (!uploadSort || pages.any { page -> page.items.any { it.id in knownIds } }) return chapters
+
+        // Uploads during the walk push everything down a page, so re-read from the top until the
+        // lists overlap. A removal moves chapters up a page and skips one, which can't be repaired.
+        val total = first.meta.total
+        if (total > 0 && pages.any { it.meta.total in 1 until total }) {
+            throw Exception("Chapters were removed on the site during the refresh")
+        }
+        if (total > 0 && chapters.size < total) {
+            val ids = chapters.mapTo(HashSet()) { it.id }
+            var page = 1
+            while (ids.size < total && page <= lastPage) {
+                val result = fetch(page, batch, paced)
+                val overlaps = result.items.any { it.id in ids }
+                result.items.forEach { if (ids.add(it.id)) chapters += it }
+                if (overlaps) break
+                page++
+            }
+            if (ids.size < total) throw Exception("Got ${ids.size} of $total chapters")
         }
         return chapters
     }
 
-    private suspend fun getChapterPage(manga: SManga, page: Int, refreshing: Boolean): ChapterItems {
-        if (refreshing && !hasSitePass()) chapterListPacer.waitForSlot()
+    private suspend fun getChapterPage(manga: SManga, page: Int, limit: Int, uploadSort: Boolean): ChapterItems {
         val url = mangaApi(manga)
             .addPathSegment("chapters")
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("limit", CHAPTER_PAGE_LIMIT.toString())
-            .addQueryParameter("order[number]", "desc")
+            .addQueryParameter("limit", limit.toString())
+            .addQueryParameter(if (uploadSort) "order[created_at]" else "order[number]", "desc")
             .addQueryParameter("v", "0")
             .addQueryParameter("w", "0")
             .build()
@@ -515,6 +589,8 @@ abstract class Comix :
             dialogTitle = "Blocked groups"
             setDefaultValue("")
         }.let(screen::addPreference)
+
+        addFetchPreferences(screen, preferences)
     }
 
     private fun SharedPreferences.deduplicateChapters() = getBoolean(DEDUPLICATE_CHAPTERS, false)
@@ -556,8 +632,7 @@ abstract class Comix :
         )
 
         private const val DEFAULT_CONTENT_RATING = "suggestive"
-        private val chapterListPacer = RequestPacer(minGapMs = 2500, maxGapMs = 5000)
-        private const val CHAPTER_PAGE_LIMIT = 100
+        private const val CHAPTER_PROBE_LIMIT = 20
         private const val BROWSE_PAGE_LIMIT = 28
         private const val BAD_GATEWAY_RETRY_MS = 5000L
         private const val ALT_HOSTS_FRAGMENT = "alt="

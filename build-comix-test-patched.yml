@@ -1,0 +1,57 @@
+name: Build Comix Test (patched)
+
+# Put this file at .github/workflows/ in YOUR FORK of the Comix extensions-source repo,
+# and put comix-test-merge.patch at patches/comix-test-merge.patch. Then Actions > Run workflow.
+# The patch is made against Comix 1.6.68; if upstream Comix has changed since, the patch step fails
+# and nothing is built (use the full-overlay zip instead).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply patch
+        run: |
+          git apply --check patches/comix-test-merge.patch
+          git apply patches/comix-test-merge.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Provision signing key (optional)
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | base64 -d > signingkey.jks
+          else
+            echo "No SIGNING_KEY secret: building with the debug key."
+          fi
+
+      - name: Build
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :src:en:comix:assembleRelease
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f signingkey.jks
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comix-test-apk
+          path: src/en/comix/build/outputs/apk/release/*.apk
+          if-no-files-found: error

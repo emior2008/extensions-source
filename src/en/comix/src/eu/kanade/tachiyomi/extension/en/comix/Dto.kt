@@ -18,6 +18,8 @@ const val CHAPTER_GROUP_ID_MEMO = "groupId"
 const val CHAPTER_LIST_DEDUPLICATED_MEMO = "chapterListDeduplicated"
 const val CHAPTER_LIST_BLOCKED_GROUPS_MEMO = "chapterListBlacklist"
 const val CHAPTER_DATA_VERSION_MEMO = "chapterDataVersion"
+const val CHAPTER_LIST_SORT_MEMO = "chapterListUploadSort"
+const val CHAPTER_FETCHED_AT_MEMO = "chapterFetchedAt"
 
 @Serializable
 class Term(
@@ -55,8 +57,12 @@ class Manga(
     private val year: Int? = null,
     private val originalLanguage: String? = null,
     private val links: Map<String, String?>? = null,
+    private val chapterUpdatedAtFormatted: String? = null,
     private val url: String,
 ) {
+    /** The site's relative label for the newest chapter upload, e.g. "3h ago", or empty. */
+    fun latestUploadLabel(): String = chapterUpdatedAtFormatted.orEmpty()
+
     @Serializable
     class Poster(
         private val medium: String? = null,
@@ -142,6 +148,7 @@ class ApiResponse<T>(val result: T)
 class Meta(
     val page: Int,
     val lastPage: Int,
+    val total: Int = 0,
 )
 
 @Serializable
@@ -200,7 +207,7 @@ class Chapter(
         }
         date_upload = parseRelativeDate(this@Chapter.createdAtFormatted)
         chapter_number = this@Chapter.number.toFloat()
-        scanlator = group?.name ?: creator?.name ?: "Official".takeIf { isOfficial }
+        scanlator = group?.name ?: creator?.name ?: if (isOfficial) "Official" else "Unknown"
     }
 }
 
@@ -228,12 +235,20 @@ class ChapterPages(
 
 private val DATE_REGEX = Regex("""^(\d+)\s*(s|m|h|d|w|mo|mos|y|yr|yrs|min|mins|sec|secs|hr|hrs|day|days|week|weeks|month|months|year|years)$""")
 
-fun parseRelativeDate(dateStr: String): Long {
+/**
+ * Turns a relative label such as "3h ago" into an epoch time.
+ *
+ * With [conservative] set, the amount is reduced by one unit (never below zero). The label is
+ * rounded down, so the real upload could be up to one unit older than shown; counting it one
+ * unit newer keeps "was this uploaded after my last fetch?" checks from missing a chapter.
+ */
+fun parseRelativeDate(dateStr: String, conservative: Boolean = false): Long {
     if (dateStr.isEmpty()) return 0L
     val trimmed = dateStr.trim().lowercase().removeSuffix(" ago")
     val match = DATE_REGEX.find(trimmed) ?: return 0L
 
-    val amount = match.groupValues[1].toIntOrNull() ?: return 0L
+    val parsed = match.groupValues[1].toIntOrNull() ?: return 0L
+    val amount = if (conservative) (parsed - 1).coerceAtLeast(0) else parsed
     val unit = match.groupValues[2]
 
     val calendar = Calendar.getInstance()

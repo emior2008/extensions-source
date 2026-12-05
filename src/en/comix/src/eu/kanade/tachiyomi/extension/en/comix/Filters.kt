@@ -143,6 +143,9 @@ class Filters(
         Filter.Header("Author / Artist — comma separated"),
         AuthorFilter(),
         ArtistFilter(),
+        Filter.Separator(),
+        Filter.Header("Paste a Comix collection link to browse it"),
+        CollectionFilters(),
     )
 
     private open class UriPartFilter(
